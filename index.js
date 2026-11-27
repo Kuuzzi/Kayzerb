@@ -1,100 +1,224 @@
 const { Bot, InlineKeyboard } = require("grammy");
 const express = require("express");
+const axios = require("axios");
+const cheerio = require("cheerio");
 
-// Setup bot
 const bot = new Bot(process.env.TELEGRAM_BOT_TOKEN);
 const ADMIN_ID = Number(process.env.ADMIN_ID || 0);
-const KEY_TTL_HOURS = 24;
 
-const keys = new Map();
-const users = new Map();
-
-function genKey() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let k = "KZR-";
-  for (let i = 0; i < 4; i++) {
-    for (let j = 0; j < 4; j++) k += chars[Math.floor(Math.random() * chars.length)];
-    if (i < 3) k += "-";
+// Helper: Parse Cookie string
+function parseCookie(cookieStr) {
+  if (typeof cookieStr === 'object') {
+    return `NetflixId=${cookieStr.NetflixId}; SecureNetflixId=${cookieStr.SecureNetflixId};`;
   }
-  return k;
+  const parts = cookieStr.split(';').map(p => p.trim());
+  const nfId = parts.find(p => p.startsWith('NetflixId='));
+  const secId = parts.find(p => p.startsWith('SecureNetflixId='));
+  if (!nfId || !secId) return null;
+  return `${nfId}; ${secId};`;
 }
 
-function isPremium(userId) {
-  const u = users.get(userId);
-  if (!u) return false;
-  if (Date.now() > u.expiresAt) { users.delete(userId); return false; }
-  return true;
+// Helper: Get NFToken
+async function getNFToken(cookieHeader) {
+  try {
+    const url = "https://www.netflix.com/api/graphql";
+    const payload = {
+      operationName: "CreateAutoLoginToken",
+      variables: {},
+      extensions: {
+        persistedQuery: {
+          version: 1,
+          sha256Hash: "b6c1f0f7f2a6f8e2a5e2b3d4c5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4" // Need real hash or query
+        }
+      }
+    };
+    
+    // Note: This requires the query string if hash fails, 
+    // but we can use a standard GraphQL query block.
+    const query = `
+      mutation createAutoLoginToken($locale: String, $input: CreateAutoLoginTokenInput!) {
+        createAutoLoginToken(locale: $locale, input: $input) {
+          token
+        }
+      }
+    `;
+    
+    // The actual GraphQL request to generate the token
+    const response = await axios.post(url, {
+      query: query,
+      variables: { 
+        locale: "en-US", 
+        input: { type: "LOGIN" } 
+      }
+    }, {
+      headers: {
+        'Cookie': cookieHeader,
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+      }
+    });
+
+    const token = response.data?.data?.createAutoLoginToken?.token;
+    if (!token) return null;
+    
+    return {
+      pc: `https://www.netflix.com/?nftoken=${token}`,
+      mobile: `https://www.netflix.com/unsupported?nftoken=${token}`,
+      tv: `https://www.netflix.com/tv2?nftoken=${token}`
+    };
+  } catch (e) {
+    return null;
+  }
 }
 
-bot.command("start", (ctx) => {
-  const kb = new InlineKeyboard()
-    .text("🔑 Redeem key", "redeem").row()
-    .text("⭐ My status", "status").row()
-    .text("ℹ️ Help", "help");
-  ctx.reply(
-    `*KayzerPrems*\n\nPremium access, keyed.\n\nTap *Redeem key* and paste yours, or send /redeem <key>.`,
-    { parse_mode: "Markdown", reply_markup: kb }
-  );
+// Helper: Check Account
+async function checkNetflixAccount(cookieHeader) {
+  try {
+    const response = await axios.get("https://www.netflix.com/YourAccount", {
+      headers: {
+        'Cookie': cookieHeader,
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      },
+      validateStatus: () => true
+    });
+
+    if (response.status !== 200) {
+      return { status: "❌ Dead/Invalid Cookie" };
+    }
+
+    const $ = cheerio.load(response.data);
+    const pageText = $('body').text();
+    
+    // Simple heuristic parsing based on account page text
+    const emailMatch = pageText.match(/([a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+\.[a-zA-Z0-9_-]+)/);
+    const planMatch = pageText.match(/(Premium|Standard|Basic|Mobile)/i);
+    
+    if (!emailMatch && !planMatch) {
+      return { status: "❌ Failed to parse account info (Cookie might be expired)" };
+    }
+
+    return {
+      status: "✅ Valid Account",
+      email: emailMatch ? emailMatch[1] : "Unknown",
+      plan: planMatch ? planMatch[1] : "Unknown"
+    };
+  } catch (e) {
+    return { status: "❌ Check Failed (Network Error)" };
+  }
+}
+
+// Bot Command: /check
+bot.command("check", async (ctx) => {
+  const args = ctx.match?.trim();
+  if (!args) {
+    return ctx.reply("Send a cookie string like:\n`/check NetflixId=xxx; SecureNetflixId=xxx` or upload a `.txt` or `.json` file.", { parse_mode: "Markdown" });
+  }
+
+  const cookieHeader = parseCookie(args);
+  if (!cookieHeader) {
+    return ctx.reply("❌ Missing NetflixId or SecureNetflixId in cookie string.");
+  }
+
+  const msg = await ctx.reply("⏳ Checking account and generating links...");
+
+  const account = await checkNetflixAccount(cookieHeader);
+  
+  if (account.status.includes("❌")) {
+    return ctx.api.editMessageText(ctx.chat.id, msg.message_id, account.status);
+  }
+
+  const links = await getNFToken(cookieHeader);
+  
+  let text = `*Account Info:*\n`;
+  text += `Status: ${account.status}\n`;
+  text += `Email: \`${account.email}\`\n`;
+  text += `Plan: ${account.plan}\n\n`;
+
+  if (links) {
+    text += `*NFToken Links:*\n`;
+    text += `[PC](${links.pc})\n`;
+    text += `[Mobile](${links.mobile})\n`;
+    text += `[TV](${links.tv})\n`;
+  } else {
+    text += `⚠️ *NFToken Generation Failed* (Plan might not support it or request blocked).`;
+  }
+
+  ctx.api.editMessageText(ctx.chat.id, msg.message_id, text, { parse_mode: "Markdown", disable_web_page_preview: true });
 });
 
-bot.command("redeem", async (ctx) => {
-  const arg = ctx.match?.trim();
-  if (!arg) return ctx.reply("Usage: /redeem KZR-XXXX-XXXX-XXXX-XXXX");
-  const entry = keys.get(arg.toUpperCase());
-  if (!entry) return ctx.reply("❌ Invalid key.");
-  if (entry.usedBy) return ctx.reply("❌ Key already used.");
-  const expiresAt = Date.now() + entry.hours * 3600 * 1000;
-  entry.usedBy = ctx.from.id;
-  users.set(ctx.from.id, { key: arg.toUpperCase(), expiresAt });
-  await ctx.reply(`✅ Key redeemed.\nPremium until: ${new Date(expiresAt).toUTCString()}`);
+// Bot Document Handler (.txt / .json)
+bot.on("message:document", async (ctx) => {
+  const doc = ctx.message.document;
+  if (!doc.file_name.endsWith('.txt') && !doc.file_name.endsWith('.json')) {
+    return ctx.reply("❌ Please upload a `.txt` or `.json` file containing the cookie.");
+  }
+
+  const msg = await ctx.reply("📥 Downloading and reading file...");
+  
+  try {
+    const fileLink = await ctx.api.getFile(doc.file_id);
+    const fileUrl = `https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${fileLink.file_path}`;
+    
+    const response = await axios.get(fileUrl);
+    const content = response.data;
+    
+    let cookieHeader = null;
+    
+    if (doc.file_name.endsWith('.json')) {
+      cookieHeader = parseCookie(JSON.parse(content));
+    } else {
+      // Netscape format or raw string
+      if (content.includes('\t')) {
+        // Netscape
+        const lines = content.split('\n');
+        let nfId = "", secId = "";
+        for (const line of lines) {
+          const parts = line.split('\t');
+          if (parts.length >= 7) {
+            if (parts[5] === 'NetflixId') nfId = parts[6];
+            if (parts[5] === 'SecureNetflixId') secId = parts[6];
+          }
+        }
+        if (nfId && secId) cookieHeader = `NetflixId=${nfId}; SecureNetflixId=${secId};`;
+      } else {
+        // Raw string
+        cookieHeader = parseCookie(content);
+      }
+    }
+
+    if (!cookieHeader) {
+      return ctx.api.editMessageText(ctx.chat.id, msg.message_id, "❌ Could not find valid Netflix cookies in the file.");
+    }
+
+    await ctx.api.editMessageText(ctx.chat.id, msg.message_id, "⏳ Checking account...");
+    
+    const account = await checkNetflixAccount(cookieHeader);
+    if (account.status.includes("❌")) {
+      return ctx.api.editMessageText(ctx.chat.id, msg.message_id, account.status);
+    }
+
+    const links = await getNFToken(cookieHeader);
+    
+    let text = `*Account Info:*\nStatus: ${account.status}\nEmail: \`${account.email}\`\nPlan: ${account.plan}\n\n`;
+    if (links) {
+      text += `*NFToken Links:*\n[PC](${links.pc})\n[Mobile](${links.mobile})\n[TV](${links.tv})\n`;
+    } else {
+      text += `⚠️ *NFToken Generation Failed*.`;
+    }
+
+    ctx.api.editMessageText(ctx.chat.id, msg.message_id, text, { parse_mode: "Markdown", disable_web_page_preview: true });
+
+  } catch (e) {
+    ctx.api.editMessageText(ctx.chat.id, msg.message_id, "❌ Error processing file.");
+  }
 });
 
-bot.command("status", (ctx) => {
-  if (!isPremium(ctx.from.id)) return ctx.reply("You're not premium. /redeem <key>");
-  const u = users.get(ctx.from.id);
-  ctx.reply(`⭐ Premium active.\nKey: \`${u.key}\`\nExpires: ${new Date(u.expiresAt).toUTCString()}`, { parse_mode: "Markdown" });
-});
-
-bot.command("genkey", async (ctx) => {
-  if (ctx.from.id !== ADMIN_ID) return ctx.reply("Admin only.");
-  const hours = Number(ctx.match?.trim()) || KEY_TTL_HOURS;
-  const k = genKey();
-  keys.set(k, { hours, usedBy: null, createdAt: Date.now() });
-  ctx.reply(`🔑 New key (\`${hours}h\`):\n\`${k}\``, { parse_mode: "Markdown" });
-});
-
-bot.command("revoke", async (ctx) => {
-  if (ctx.from.id !== ADMIN_ID) return ctx.reply("Admin only.");
-  const id = Number(ctx.match?.trim());
-  if (!id) return ctx.reply("Usage: /revoke <user_id>");
-  users.delete(id);
-  ctx.reply(`Revoked premium for ${id}.`);
-});
-
-bot.callbackQuery("redeem", (ctx) => { ctx.answerCallbackQuery(); ctx.reply("Send: /redeem KZR-XXXX-XXXX-XXXX-XXXX"); });
-bot.callbackQuery("status", (ctx) => {
-  ctx.answerCallbackQuery();
-  if (!isPremium(ctx.from.id)) return ctx.reply("You're not premium.");
-  const u = users.get(ctx.from.id);
-  ctx.reply(`⭐ Active. Expires ${new Date(u.expiresAt).toUTCString()}`);
-});
-bot.callbackQuery("help", (ctx) => {
-  ctx.answerCallbackQuery();
-  ctx.reply(`/start — menu\n/redeem <key> — activate premium\n/status — your status\n\nAdmin: /genkey [hours], /revoke <user_id>`);
-});
-
-bot.command("premium", (ctx) => {
-  if (!isPremium(ctx.from.id)) return ctx.reply("🔒 Premium only. /redeem <key>");
-  ctx.reply("✅ This is the premium-only command. Put your real feature here.");
-});
-
-// --- Keep-alive web server for Render ---
+// --- Keep-alive web server ---
 const app = express();
-app.get("/", (req, res) => res.send("Bot is online and polling."));
-app.listen(process.env.PORT || 3000, () => {
-  console.log("Express server listening for Render health checks");
-});
+app.get("/", (req, res) => res.send("Netflix Checker Bot is online."));
+app.listen(process.env.PORT || 3000);
 
-// --- Start the bot (Polling mode) ---
+// --- Start Polling ---
 bot.start();
-console.log("Telegram bot polling started.");
+console.log("Bot started.");
